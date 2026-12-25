@@ -30,11 +30,11 @@ class ByteJEPAConfig:
 
 DEBUG_50M = ByteJEPAConfig(
     name="DEBUG_50M",
-    d_model=512,
+    d_model=448,
     brain_layers=5,
     num_heads=8,
     ff_multiplier=4.0,
-    ngram_vocab_size=16_384,
+    ngram_vocab_size=12_288,
     patch_bytes=64,
     max_patches=32,
     batch_size=8,
@@ -52,7 +52,7 @@ SCALE_2B = ByteJEPAConfig(
     d_model=2048,
     brain_layers=24,
     num_heads=16,
-    ff_multiplier=2.5,
+    ff_multiplier=2.0,
     ngram_vocab_size=8192,
     patch_bytes=128,
     max_patches=128,
