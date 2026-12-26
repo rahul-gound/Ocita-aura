@@ -495,4 +495,155 @@ def compute_ux_score(
         0.20 * fitts_score
         + 0.20 * hicks_score
         + 0.20 * cognitive_score
-        + 0.20 *
+        + 0.20 * gestalt_score
+        + 0.20 * a11y_score
+    )
+    scores = {
+        "fitts": fitts_score,
+        "hicks": hicks_score,
+        "cognitive_load": cognitive_score,
+        "hierarchy": gestalt_score,
+        "accessibility": a11y_score,
+    }
+    return round(min(1.0, max(0.0, total)), 4), scores
+
+
+def encode_fixed(text: str, seq_len: int) -> np.ndarray:
+    raw = np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.uint16)[: seq_len - 2]
+    packed = np.full(seq_len, 258, dtype=np.uint16)
+    packed[0] = 256
+    packed[1 : 1 + len(raw)] = raw
+    packed[1 + len(raw)] = 257
+    return packed
+
+
+async def inspect_ui(browser: Browser, jsx: str, width: int, height: int) -> Dict[str, Any]:
+    page = await browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        safe_jsx = sanitize_jsx_for_harness(jsx).replace("</script>", "<\\/script>")
+        html = HARNESS_HTML.replace("__USER_JSX__", safe_jsx)
+        await page.set_content(html, wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_function(
+            "() => document.querySelector('#root')?.innerText.trim().length > 0",
+            timeout=60000,
+        )
+        await page.wait_for_timeout(300)
+        if errors:
+            raise RuntimeError(f"React runtime error: {errors[0]}")
+        result = await page.evaluate(AUDIT_JS)
+        if not result.get("rendered"):
+            raise RuntimeError("Component did not render visible content")
+        return result
+    finally:
+        await page.close()
+
+
+async def render_and_score(browser: Browser, jsx: str) -> Tuple[float, Dict[str, float], Dict[str, Any]]:
+    desktop = await inspect_ui(browser, jsx, 1280, 800)
+    mobile = await inspect_ui(browser, jsx, 375, 812)
+    score, dimensions = compute_ux_score(desktop, mobile, jsx)
+    return score, dimensions, {"desktop": desktop, "mobile": mobile}
+
+
+async def run(args: argparse.Namespace) -> None:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Set OPENAI_API_KEY before generating premium-taste samples")
+    model = args.model or os.getenv("LLM_MODEL", "gpt-4o-mini")
+    scenarios = build_scenarios(args.limit, args.seed)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = output_dir / "checkpoint.jsonl"
+    completed: Dict[int, Dict[str, Any]] = {}
+    if checkpoint_path.exists():
+        with checkpoint_path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                    if item.get("status") == "done":
+                        completed[int(item["index"])] = item["record"]
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    print("[WARN] Ignoring malformed checkpoint line.", file=sys.stderr)
+
+    records = [completed[index] for index in sorted(completed)]
+    semaphore = asyncio.Semaphore(args.concurrency)
+    checkpoint_lock = asyncio.Lock()
+    client = AsyncOpenAI(api_key=api_key, base_url=os.getenv("OPENAI_BASE_URL"))
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+
+        async def process_one(index: int, scenario: Scenario) -> None:
+            if index in completed:
+                return
+            async with semaphore:
+                if args.delay:
+                    await asyncio.sleep(args.delay)
+                pair = await generate_sample_pair(client, model, scenario)
+                if pair is None:
+                    return
+                try:
+                    cluttered_score, cluttered_dimensions, cluttered_metrics = await render_and_score(
+                        browser, pair["cluttered_jsx"]
+                    )
+                    premium_score, premium_dimensions, premium_metrics = await render_and_score(
+                        browser, pair["premium_jsx"]
+                    )
+                    record = {
+                        **asdict(scenario),
+                        **pair,
+                        "cluttered_score": cluttered_score,
+                        "premium_score": premium_score,
+                        "cluttered_score_dimensions": cluttered_dimensions,
+                        "premium_score_dimensions": premium_dimensions,
+                        "render_metrics": {
+                            "cluttered": cluttered_metrics,
+                            "premium": premium_metrics,
+                        },
+                    }
+                except Exception as exc:
+                    print(f"[RENDER ERROR] {scenario.scenario_id}: {exc}", file=sys.stderr)
+                    return
+                async with checkpoint_lock:
+                    with checkpoint_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"index": index, "status": "done", "record": record}) + "\n")
+                    records.append(record)
+
+        try:
+            await asyncio.gather(*(process_one(index, scenario) for index, scenario in enumerate(scenarios)))
+        finally:
+            await browser.close()
+            await client.close()
+
+    if not records:
+        raise RuntimeError("No premium-taste pairs were successfully generated and rendered")
+    records.sort(key=lambda record: record["scenario_id"])
+    pd.DataFrame(records).to_parquet(output_dir / "premium_taste.parquet", compression="zstd", index=False)
+    npy_dir = output_dir / "npy"
+    npy_dir.mkdir(parents=True, exist_ok=True)
+    packed = np.stack(
+        [encode_fixed(json.dumps(record, ensure_ascii=False), args.seq_len) for record in records]
+    )
+    np.save(npy_dir / "premium_taste.npy", packed)
+    print(f"[DONE] Saved {len(records)} premium-taste pairs to {output_dir}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate rendered premium-taste React training pairs.")
+    parser.add_argument("--limit", type=int, default=20, help="Number of scenarios to generate")
+    parser.add_argument("--model", default=None, help="OpenAI-compatible model name")
+    parser.add_argument("--delay", type=float, default=1.0, help="Delay before each API request")
+    parser.add_argument("--concurrency", type=int, default=2, help="Maximum concurrent API/render jobs")
+    parser.add_argument("--seq-len", type=int, default=4096)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output-dir", type=Path, default=Path("datasets/premium_taste"))
+    args = parser.parse_args()
+    if args.limit < 1 or args.concurrency < 1 or args.seq_len < 2 or args.delay < 0:
+        parser.error("--limit and --concurrency must be positive; --seq-len >= 2; --delay >= 0")
+    return args
+
+
+if __name__ == "__main__":
+    asyncio.run(run(parse_args()))

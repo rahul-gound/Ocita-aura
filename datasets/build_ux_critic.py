@@ -473,4 +473,257 @@ DOM_INSPECTION_JS = r"""
 
   const inputs = Array.from(document.querySelectorAll('input, select, textarea')).filter(isVisible);
   for (const inp of inputs) {
-    
+    const rect = inp.getBoundingClientRect();
+    if (rect.width < 44 || rect.height < 44) smallTouchTargets++;
+  }
+
+  const navLinkCount = Array.from(document.querySelectorAll('nav a')).filter(isVisible).length;
+  const headings = Array.from(root ? root.querySelectorAll('h1, h2, h3') : []);
+  const headingSize = headings.reduce((size, el) => Math.max(size, parseFloat(getComputedStyle(el).fontSize) || 0), 0);
+  const bodySizes = Array.from(root ? root.querySelectorAll('p, li, label, span') : [])
+    .filter(isVisible)
+    .map(el => parseFloat(getComputedStyle(el).fontSize) || 0)
+    .filter(size => size > 0)
+    .sort((a, b) => a - b);
+  const bodySize = bodySizes.length ? bodySizes[Math.floor(bodySizes.length / 2)] : 14;
+  const landmarkCount = root ? root.querySelectorAll('main, header, nav, section, h1').length : 0;
+  const hierarchyRatio = headingSize / Math.max(bodySize, 12);
+
+  return {
+    rendered: hasContent,
+    viewportWidth: vw,
+    horizontalOverflow,
+    primaryCtaCount,
+    smallTouchTargets,
+    interactiveCount: buttons.length + inputs.length,
+    navLinkCount,
+    headingSize,
+    bodySize,
+    hierarchyRatio,
+    landmarkCount
+  };
+}
+"""
+
+
+def encode_fixed(text: str, seq_len: int) -> np.ndarray:
+    raw = np.frombuffer(text.encode("utf-8"), dtype=np.uint8).astype(np.uint16)[: seq_len - 2]
+    packed = np.full(seq_len, 258, dtype=np.uint16)
+    packed[0] = 256
+    packed[1 : 1 + len(raw)] = raw
+    packed[1 + len(raw)] = 257
+    return packed
+
+
+def load_components(input_path: Path | None, limit: int | None) -> list[str]:
+    if input_path is None:
+        components = list(SEED_COMPONENTS)
+    elif input_path.is_dir():
+        parquet_files = sorted(input_path.rglob("*.parquet"))
+        jsx_files = sorted([*input_path.rglob("*.jsx"), *input_path.rglob("*.tsx")])
+        jsonl_files = sorted(input_path.rglob("*.jsonl"))
+        components = []
+        for path in parquet_files:
+            frame = pd.read_parquet(path)
+            for row in frame.to_dict("records"):
+                code = row.get("state_a_code") or row.get("jsx_code") or row.get("text")
+                if isinstance(code, str) and len(code.strip()) > 30:
+                    components.append(code)
+        for path in jsonl_files:
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    code = row.get("jsx_code") or row.get("state_a_code") or row.get("text")
+                    if isinstance(code, str) and len(code.strip()) > 30:
+                        components.append(code)
+        components.extend(path.read_text(encoding="utf-8") for path in jsx_files)
+    else:
+        components = []
+        if input_path.suffix == ".parquet":
+            frame = pd.read_parquet(input_path)
+            for row in frame.to_dict("records"):
+                code = row.get("state_a_code") or row.get("jsx_code") or row.get("text")
+                if isinstance(code, str):
+                    components.append(code)
+        elif input_path.suffix == ".jsonl":
+            with input_path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    code = row.get("jsx_code") or row.get("state_a_code") or row.get("text")
+                    if isinstance(code, str):
+                        components.append(code)
+        elif input_path.suffix in {".jsx", ".tsx"}:
+            components = [input_path.read_text(encoding="utf-8")]
+        else:
+            raise ValueError(f"Unsupported input format: {input_path}")
+    components = [item.strip() for item in components if item.strip()]
+    if limit is not None:
+        components = components[:limit]
+    if not components:
+        raise ValueError(f"No JSX components found in {input_path}")
+    return components
+
+
+def score_metrics(
+    desktop: dict[str, Any], mobile: dict[str, Any]
+) -> tuple[float, list[str], dict[str, float]]:
+    violations: list[str] = []
+    ctas = desktop["primaryCtaCount"]
+    hicks = 1.0 if ctas == 1 else max(0.0, 1.0 - abs(ctas - 1) * 0.2)
+    nav_links = desktop["navLinkCount"]
+    if nav_links > 7:
+        hicks *= max(0.2, 1.0 - (nav_links - 7) * 0.08)
+        violations.append("bloated_navigation")
+    fitts = 1.0 - min(
+        1.0,
+        (desktop["smallTouchTargets"] + mobile["smallTouchTargets"])
+        / max(1, desktop["interactiveCount"] + mobile["interactiveCount"]),
+    )
+    overflow = 0.0 if mobile["horizontalOverflow"] else 1.0
+    hierarchy = min(1.0, max(0.0, (desktop["hierarchyRatio"] - 1.0) / 0.8))
+    hierarchy = 0.7 * hierarchy + 0.3 * min(1.0, desktop["landmarkCount"] / 3)
+    if ctas > 2:
+        violations.append("competing_ctas")
+    if desktop["smallTouchTargets"] or mobile["smallTouchTargets"]:
+        violations.append("small_touch_targets")
+    if mobile["horizontalOverflow"]:
+        violations.append("mobile_overflow")
+    if hierarchy < 0.45:
+        violations.append("weak_hierarchy")
+    breakdown = {
+        "hicks": round(hicks, 4),
+        "fitts": round(fitts, 4),
+        "mobile_overflow": overflow,
+        "hierarchy": round(hierarchy, 4),
+    }
+    return round(sum(breakdown.values()) / len(breakdown), 4), violations, breakdown
+
+
+async def inspect_component(browser: Browser, jsx: str, width: int, height: int) -> dict[str, Any]:
+    page = await browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+    try:
+        await page.set_content(build_html_harness(jsx), wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_function(
+            "() => window.__RENDER_COMPLETE__ === true || Boolean(window.__MOUNT_ERROR__)",
+            timeout=60000,
+        )
+        mount_error = await page.evaluate("() => window.__MOUNT_ERROR__ || null")
+        if mount_error:
+            raise RuntimeError(f"React component failed to mount: {mount_error}")
+        await page.wait_for_timeout(400)
+        result = await page.evaluate(DOM_INSPECTION_JS)
+        if not result.get("rendered"):
+            raise RuntimeError("React component rendered no visible text")
+        return result
+    finally:
+        await page.close()
+
+
+async def run(args: argparse.Namespace) -> None:
+    source = args.input
+    if args.dry_run and source is None:
+        components = load_components(None, args.limit or 4)
+    else:
+        if source is None:
+            candidate = Path("datasets/react_transition_jepa/parquet")
+            if not candidate.exists():
+                raise FileNotFoundError(
+                    "No input dataset found; pass --input or use --dry-run for built-in JSX seeds"
+                )
+            source = candidate
+        components = load_components(source, args.limit)
+
+    rng = random.Random(args.seed)
+    negative_indices = set(rng.sample(range(len(components)), round(len(components) * 0.30)))
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = output_dir / "checkpoint.jsonl"
+    completed: dict[int, dict[str, Any]] = {}
+    if checkpoint_path.exists():
+        with checkpoint_path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                    if item.get("status") == "done":
+                        completed[int(item["index"])] = item["record"]
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    logger.warning("Ignoring malformed checkpoint line.")
+
+    records = [completed[index] for index in sorted(completed)]
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        try:
+            for index, component in enumerate(components):
+                if index in completed:
+                    continue
+                is_negative = index in negative_indices
+                jsx, injected = HardNegativeMutator(args.seed + index).mutate(component) if is_negative else (component, [])
+                try:
+                    desktop = await inspect_component(browser, jsx, 1280, 800)
+                    mobile = await inspect_component(browser, jsx, 375, 812)
+                    score, violations, breakdown = score_metrics(desktop, mobile)
+                    record = {
+                        "jsx_code": jsx,
+                        "simplified_dom_tree": json.dumps({"desktop": desktop, "mobile": mobile}, sort_keys=True),
+                        "psychology_score": score,
+                        "score_breakdown": breakdown,
+                        "violation_tags": sorted(set(injected + violations)),
+                    }
+                    records.append(record)
+                    with checkpoint_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"index": index, "status": "done", "record": record}) + "\n")
+                except Exception as exc:
+                    logger.error("Could not inspect component %d: %s", index, exc)
+                    with checkpoint_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"index": index, "status": "error", "error": str(exc)}) + "\n")
+        finally:
+            await browser.close()
+
+    if not records:
+        raise RuntimeError("No components were successfully inspected")
+    pd.DataFrame(records).to_parquet(output_dir / "ux_critic.parquet", compression="zstd", index=False)
+    npy_dir = output_dir / "npy"
+    npy_dir.mkdir(parents=True, exist_ok=True)
+    packed = np.stack([
+        encode_fixed(
+            json.dumps(
+                {
+                    "jsx_code": row["jsx_code"],
+                    "psychology_score": row["psychology_score"],
+                    "score_breakdown": row["score_breakdown"],
+                    "violation_tags": row["violation_tags"],
+                },
+                ensure_ascii=False,
+            ),
+            args.seq_len,
+        )
+        for row in records
+    ])
+    np.save(npy_dir / "ux_critic.npy", packed)
+    logger.info("Wrote %d UX critic rows to %s", len(records), output_dir)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build rendered UX-psychology critic data.")
+    parser.add_argument("--input", type=Path, default=None, help="Input JSX, JSONL, Parquet, or directory")
+    parser.add_argument("--output-dir", type=Path, default=Path("datasets/ux_critic"))
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--seq-len", type=int, default=4096)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--dry-run", action="store_true", help="Use built-in seeds when no input is supplied")
+    args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.seq_len < 2:
+        parser.error("--seq-len must be at least 2")
+    return args
+
+
+if __name__ == "__main__":
+    asyncio.run(run(parse_args()))

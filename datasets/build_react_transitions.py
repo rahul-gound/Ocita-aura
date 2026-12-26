@@ -20,10 +20,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import httpx
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from openai import AsyncOpenAI
 from datasets import load_dataset
 
 # ---------------------------------------------------------------------------
@@ -195,94 +195,46 @@ def parse_llm_json(raw_text: str) -> Optional[Tuple[str, str]]:
 
 
 class LLMTransitionGenerator:
-    """Async client supporting Gemini REST API and OpenAI-compatible endpoints."""
+    """Generate transitions through an OpenAI-compatible async chat API."""
 
-    def __init__(
-        self,
-        provider: str,
-        model: str,
-        api_key: str,
-        base_url: Optional[str] = None,
-        max_retries: int = 5,
-        timeout: float = 90.0,
-    ) -> None:
-        self.provider = provider.lower()
+    def __init__(self, client: AsyncOpenAI, model: str, max_retries: int = 5) -> None:
+        self.client = client
         self.model = model
-        self.api_key = api_key
         self.max_retries = max_retries
-        self.timeout = timeout
 
-        if self.provider == "gemini":
-            self.base_url = (base_url or "[https://generativelanguage.googleapis.com/v1beta](https://generativelanguage.googleapis.com/v1beta)").rstrip("/")
-        elif self.provider == "openai":
-            self.base_url = (base_url or "[https://api.openai.com/v1](https://api.openai.com/v1)").rstrip("/")
-        else:
-            raise ValueError(f"Unsupported provider '{provider}'. Use 'gemini' or 'openai'.")
-
-    async def generate_transition(
-        self, client: httpx.AsyncClient, state_a_code: str
-    ) -> Optional[Tuple[str, str]]:
+    async def generate_transition(self, state_a_code: str) -> Optional[Tuple[str, str]]:
         user_prompt = (
             "Here is State A (a React + Tailwind JSX component). "
             "Generate a realistic frontend engineering edit and the complete updated State B component.\n\n"
             f"```jsx\n{state_a_code}\n```"
         )
 
-        for attempt in range(1, self.max_retries + 1):
+        for attempt in range(self.max_retries):
             try:
-                if self.provider == "gemini":
-                    url = f"{self.base_url}/models/{self.model}:generateContent"
-                    params = {"key": self.api_key}
-                    payload = {
-                        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                        "generationConfig": {
-                            "temperature": 0.7,
-                            "responseMimeType": "application/json",
-                        },
-                    }
-                    resp = await client.post(url, params=params, json=payload, timeout=self.timeout)
-                else:
-                    url = f"{self.base_url}/chat/completions"
-                    headers = {
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    }
-                    payload = {
-                        "model": self.model,
-                        "temperature": 0.7,
-                        "response_format": {"type": "json_object"},
-                        "messages": [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                    }
-                    resp = await client.post(url, headers=headers, json=payload, timeout=self.timeout)
-
-                # Rate limit or transient server error -> backoff & retry
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    retry_after = resp.headers.get("Retry-After")
-                    delay = float(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt) + random.uniform(0.2, 1.0)
-                    log.warning("HTTP %d (attempt %d/%d). Retrying in %.1fs...", resp.status_code, attempt, self.max_retries, delay)
-                    await asyncio.sleep(delay)
-                    continue
-
-                resp.raise_for_status()
-                body = resp.json()
-
-                if self.provider == "gemini":
-                    raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
-                else:
-                    raw_text = body["choices"][0]["message"]["content"]
-
+                response = await self.client.chat.completions.create(
+                    model=self.model,
+                    temperature=0.7,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                )
+                raw_text = response.choices[0].message.content or ""
                 parsed = parse_llm_json(raw_text)
                 if parsed is not None:
                     return parsed
-                log.warning("Malformed JSON from LLM on attempt %d/%d.", attempt, self.max_retries)
-
-            except (httpx.RequestError, KeyError, IndexError) as exc:
-                delay = (2 ** attempt) + random.uniform(0.2, 1.0)
-                log.warning("Request error (%s) on attempt %d/%d. Retrying in %.1fs...", exc, attempt, self.max_retries, delay)
+                log.warning("Malformed JSON from LLM on attempt %d/%d.", attempt + 1, self.max_retries)
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code not in (None, 429, 500, 502, 503, 504):
+                    log.error("LLM request failed with HTTP %s: %s", status_code, exc)
+                    return None
+                if attempt + 1 == self.max_retries:
+                    log.warning("LLM request failed after %d attempts: %s", self.max_retries, exc)
+                    return None
+                delay = min(60.0, (2**attempt) + random.uniform(0.2, 1.0))
+                log.warning("LLM request failed (%s); retrying in %.1fs.", exc, delay)
                 await asyncio.sleep(delay)
 
         return None
@@ -343,8 +295,7 @@ def encode_utf8_fixed(text: str, max_len: int) -> Tuple[np.ndarray, int]:
 def pack_parquet_to_npy(
     parquet_dir: Path,
     npy_dir: Path,
-    max_code_len: int = 4096,
-    max_action_len: int = 256,
+    seq_len: int = 4096,
 ) -> Dict[str, Any]:
     """
     Read all Parquet shards and pack into static-shape uint16 .npy arrays
@@ -358,25 +309,17 @@ def pack_parquet_to_npy(
     full_table = pa.concat_tables(tables)
     n = full_table.num_rows
 
-    state_a_arr = np.full((n, max_code_len), PAD_ID, dtype=np.uint16)
-    action_arr = np.full((n, max_action_len), PAD_ID, dtype=np.uint16)
-    state_b_arr = np.full((n, max_code_len), PAD_ID, dtype=np.uint16)
-    lengths_arr = np.zeros((n, 3), dtype=np.int32)  # [len_a, len_action, len_b]
-
     col_a = full_table["state_a_code"].to_pylist()
     col_act = full_table["action_prompt"].to_pylist()
     col_b = full_table["state_b_code"].to_pylist()
-
-    for i in range(n):
-        state_a_arr[i], lengths_arr[i, 0] = encode_utf8_fixed(col_a[i], max_code_len)
-        action_arr[i], lengths_arr[i, 1] = encode_utf8_fixed(col_act[i], max_action_len)
-        state_b_arr[i], lengths_arr[i, 2] = encode_utf8_fixed(col_b[i], max_code_len)
+    texts = [
+        f"<state_a>\n{state_a}\n</state_a>\n<action>\n{action}\n</action>\n<state_b>\n{state_b}\n</state_b>"
+        for state_a, action, state_b in zip(col_a, col_act, col_b)
+    ]
+    packed = np.stack([encode_utf8_fixed(text, seq_len)[0] for text in texts])
 
     npy_dir.mkdir(parents=True, exist_ok=True)
-    np.save(npy_dir / "state_a.npy", state_a_arr)
-    np.save(npy_dir / "action.npy", action_arr)
-    np.save(npy_dir / "state_b.npy", state_b_arr)
-    np.save(npy_dir / "lengths.npy", lengths_arr)
+    np.save(npy_dir / "react_transitions.npy", packed)
 
     meta = {
         "num_examples": n,
@@ -386,10 +329,7 @@ def pack_parquet_to_npy(
         "pad_id": PAD_ID,
         "dtype": "uint16",
         "shapes": {
-            "state_a.npy": list(state_a_arr.shape),
-            "action.npy": list(action_arr.shape),
-            "state_b.npy": list(state_b_arr.shape),
-            "lengths.npy": list(lengths_arr.shape),
+            "react_transitions.npy": list(packed.shape),
         },
     }
     (npy_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -404,91 +344,84 @@ async def run_generation_pipeline(args: argparse.Namespace) -> None:
     output_dir = Path(args.output_dir)
 
     if args.pack_only:
-        pack_parquet_to_npy(
-            parquet_dir=output_dir / "parquet",
-            npy_dir=output_dir / "npy",
-            max_code_len=args.max_code_len,
-            max_action_len=args.max_action_len,
-        )
+        pack_parquet_to_npy(output_dir / "parquet", output_dir / "npy", args.seq_len)
         return
 
-    # Resolve provider + API key from environment
-    provider = args.provider or os.getenv("LLM_PROVIDER", "gemini")
-    if provider.lower() == "gemini":
-        api_key = os.getenv("GEMINI_API_KEY")
-        model = args.model or os.getenv("LLM_MODEL", "gemini-2.5-flash")
-        base_url = os.getenv("GEMINI_BASE_URL")
-    else:
-        api_key = os.getenv("OPENAI_API_KEY")
-        model = args.model or os.getenv("LLM_MODEL", "gpt-4o-mini")
-        base_url = os.getenv("OPENAI_BASE_URL")
-
+    api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
-        env_var = "GEMINI_API_KEY" if provider.lower() == "gemini" else "OPENAI_API_KEY"
-        log.error("Missing %s environment variable.", env_var)
+        log.error("Missing OPENAI_API_KEY environment variable.")
         sys.exit(1)
 
+    model = args.model or os.getenv("LLM_MODEL", "gpt-4o-mini")
     esbuild_cmd = resolve_esbuild_cmd()
     log.info("Using esbuild command: %s", " ".join(esbuild_cmd))
 
     seeds = load_seed_components(args.dataset, args.split, args.limit, args.seed)
-    generator = LLMTransitionGenerator(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=base_url,
-    )
-
+    output_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = output_dir / "checkpoint.jsonl"
+    completed: Dict[int, Dict[str, Any]] = {}
+    if checkpoint_path.exists():
+        with checkpoint_path.open(encoding="utf-8") as checkpoint:
+            for line in checkpoint:
+                try:
+                    item = json.loads(line)
+                    if item.get("status") == "passed" and item.get("record"):
+                        completed[int(item["index"])] = item
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    log.warning("Ignoring malformed checkpoint line.")
+    records: List[Dict[str, str]] = [
+        item["record"] for item in completed.values() if item.get("record")
+    ]
+    stats = {"total": len(seeds), "llm_failed": 0, "syntax_failed": 0, "passed": len(records)}
     sem = asyncio.Semaphore(args.concurrency)
-    verified_records: List[Dict[str, str]] = []
-    stats = {"total": len(seeds), "llm_failed": 0, "syntax_failed": 0, "passed": 0}
+    checkpoint_lock = asyncio.Lock()
+    client = AsyncOpenAI(api_key=api_key, base_url=os.getenv("OPENAI_BASE_URL"))
+    generator = LLMTransitionGenerator(client=client, model=model)
 
-    async with httpx.AsyncClient() as client:
-
-        async def process_one(idx: int, state_a: str) -> None:
-            async with sem:
-                result = await generator.generate_transition(client, state_a)
-                if result is None:
-                    stats["llm_failed"] += 1
-                    return
-
+    async def process_one(idx: int, state_a: str) -> None:
+        if idx in completed:
+            return
+        async with sem:
+            if args.delay:
+                await asyncio.sleep(args.delay)
+            result = await generator.generate_transition(state_a)
+            record = None
+            status = "llm_failed"
+            if result:
                 action_prompt, state_b = result
-                ok, err = await verify_jsx_syntax(state_b, esbuild_cmd)
-                if not ok:
-                    stats["syntax_failed"] += 1
-                    log.debug("[%d] Discarded invalid JSX: %s", idx, err.splitlines()[0] if err else "unknown")
-                    return
-
-                verified_records.append(
-                    {
+                valid, error = await verify_jsx_syntax(state_b, esbuild_cmd)
+                if valid:
+                    status = "passed"
+                    record = {
                         "state_a_code": state_a,
                         "action_prompt": action_prompt,
                         "state_b_code": state_b,
                     }
-                )
-                stats["passed"] += 1
-                if stats["passed"] % 10 == 0 or stats["passed"] == len(seeds):
-                    log.info(
-                        "Progress: %d passed | %d syntax-rejected | %d llm-failed",
-                        stats["passed"],
-                        stats["syntax_failed"],
-                        stats["llm_failed"],
-                    )
+                else:
+                    status = "syntax_failed"
+                    log.debug("[%d] Invalid JSX: %s", idx, error.splitlines()[0] if error else "unknown")
+            async with checkpoint_lock:
+                with checkpoint_path.open("a", encoding="utf-8") as checkpoint:
+                    checkpoint.write(json.dumps({"index": idx, "status": status, "record": record}) + "\n")
+                if record:
+                    records.append(record)
+                stats[status] += 1
 
-        tasks = [asyncio.create_task(process_one(i, code)) for i, code in enumerate(seeds)]
-        await asyncio.gather(*tasks)
+    try:
+        await asyncio.gather(*(process_one(i, code) for i, code in enumerate(seeds)))
+    finally:
+        await client.close()
 
     log.info("Generation complete: %s", stats)
-    if not verified_records:
+    if not records:
         log.error("No valid triplets were generated. Exiting without writing shards.")
         sys.exit(1)
 
-    write_parquet_shards(verified_records, output_dir, args.shard_size)
+    write_parquet_shards(records, output_dir, args.shard_size)
     pack_parquet_to_npy(
         parquet_dir=output_dir / "parquet",
         npy_dir=output_dir / "npy",
-        max_code_len=args.max_code_len,
-        max_action_len=args.max_action_len,
+        seq_len=args.seq_len,
     )
 
 
@@ -497,6 +430,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dataset", default="cfahlgren1/react-code-instructions", help="HF seed dataset")
     p.add_argument("--split", default="train", help="Dataset split")
     p.add_argument("--limit", type=int, default=None, help="Limit number of seed components (e.g. 20)")
-    p.add_argument("--output-dir", default="data/react_transition_jepa", help="Output directory")
-    p.add_argument("--provider", choices=["gemini", "openai"], default=None, help="LLM provider")
-    p.add_argument("--model", default=No
+    p.add_argument("--output-dir", default="datasets/react_transition_jepa", help="Output directory")
+    p.add_argument("--model", default=None, help="OpenAI-compatible model name")
+    p.add_argument("--seed", type=int, default=42, help="Deterministic shuffle seed")
+    p.add_argument("--concurrency", type=int, default=2, help="Concurrent LLM requests")
+    p.add_argument("--delay", type=float, default=1.0, help="Delay in seconds before each LLM request")
+    p.add_argument("--shard-size", type=int, default=1000, help="Examples per Parquet shard")
+    p.add_argument("--seq-len", type=int, default=4096, help="Fixed TPU sequence length")
+    p.add_argument("--pack-only", action="store_true", help="Pack existing Parquet shards to .npy")
+    args = p.parse_args()
+    if args.seq_len < 2 or args.concurrency < 1 or args.delay < 0 or args.shard_size < 1:
+        p.error("--seq-len must be >= 2, --concurrency and --shard-size >= 1, and --delay >= 0")
+    return args
+
+
+if __name__ == "__main__":
+    asyncio.run(run_generation_pipeline(parse_args()))
